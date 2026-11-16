@@ -165,6 +165,19 @@ function init_gopay_gateway_gateway() {
 		}
 
 		/**
+		 * Check if the current payment is a payment retry
+		 * (retry option enabled and customer pays an existing order on the order-pay page).
+		 *
+		 * @return bool
+		 * @since  1.0.38
+		 */
+		private function is_payment_retry(): bool {
+			return $this->payment_retry &&
+				is_page( wc_get_page_id( 'checkout' ) ) &&
+				! empty( get_query_var( 'order-pay' ) );
+		}
+
+		/**
 		 * Get Gopay_Gateway_Gateway instance if it exists
 		 * or create a new one.
 		 *
@@ -569,7 +582,7 @@ function init_gopay_gateway_gateway() {
 							'gopay-gateway'
 						),
 						'description' => __(
-							'If enabled, payment retry of a failed payment will be done using the same payment method that was selected when customer was placing an order.',
+							'If enabled, a failed payment can be retried only with the payment method selected when the customer placed the order. Orders with a subscription can be retried only with a payment card. If the original payment method is not available, all enabled payment methods are offered.',
 							'gopay-gateway'
 						),
 						'desc_tip'    => true,
@@ -869,10 +882,15 @@ function init_gopay_gateway_gateway() {
 
 			$enabled_payment_methods = '';
 			$checked                 = 'checked="checked"';
-			$payment_retry           = ( $this->payment_retry &&
-				is_page( wc_get_page_id( 'checkout' ) ) &&
-				! empty( get_query_var( 'order-pay' ) ) );
-			if ( ! $payment_retry ) {
+			$retry_instruments       = null;
+			if ( $this->is_payment_retry() ) {
+				$order             = wc_get_order( absint( get_query_var( 'order-pay' ) ) );
+				$retry_instruments = $order ? Gopay_Gateway_API::get_retry_payment_instruments( $order ) : null;
+			}
+
+			// Payment methods selection, also on payment retry when the original
+			// payment method is unknown or no longer available.
+			if ( empty( $retry_instruments ) ) {
 				// Only supported by the currency.
 				$supported_payment_methods = $this->get_option(
 					'gopay_payment_methods_' . get_woocommerce_currency(),
@@ -1047,6 +1065,29 @@ function init_gopay_gateway_gateway() {
 
 					$checked = '';
 				}
+			} else {
+				// Payment retry - only the original payment method (or its group) is allowed.
+				$payment_methods = Gopay_Gateway_Options::supported_payment_methods();
+				$banks           = Gopay_Gateway_Options::supported_banks();
+				$labels          = array();
+				foreach ( $retry_instruments['allowed'] as $payment_method ) {
+					$label = $payment_methods[ $payment_method ]['label'] ?? $payment_method;
+
+					// Preselected bank, e.g. "Bank account (Komerční Banka)".
+					if ( 'BANK_ACCOUNT' === $payment_method && ! empty( $banks[ $retry_instruments['swift'] ]['label'] ) ) {
+						$label .= ' (' . $banks[ $retry_instruments['swift'] ]['label'] . ')';
+					}
+
+					$labels[] = $label;
+				}
+
+				echo '<p class="payment_method_' . esc_attr( GOPAY_GATEWAY_ID ) . '_retry">' . esc_html(
+					sprintf(
+						/* translators: %s: comma separated list of payment methods. */
+						__( 'Payment will be retried with: %s', 'gopay-gateway' ),
+						implode( ', ', $labels )
+					)
+				) . '</p>';
 			}
 
 			// Check if Apple pay is available.
@@ -1087,6 +1128,9 @@ function init_gopay_gateway_gateway() {
 		 */
 		public function process_payment( $order_id ): array {
 			$order = wc_get_order( $order_id );
+			// Order status and time before this request, used by the duplicate-submit guard.
+			$previous_status = $order->get_status();
+			$request_started = time();
 			$order->set_status( 'pending' );
 			$order->save();
 
@@ -1115,18 +1159,23 @@ function init_gopay_gateway_gateway() {
 				$last_created_at = (int) $order->get_meta( '_GoPay_payment_created_at' );
 				$dedupe_window   = (int) apply_filters( 'gopay_gateway_payment_dedupe_window', 30 );
 
-				if ( $existing_tx_id && $last_created_at && ( time() - $last_created_at ) < $dedupe_window ) {
+				// Failed order = the customer came back from the gateway without paying, so this
+				// is a new payment attempt and the abandoned payment is not reused. A payment
+				// created by a concurrent request (double click) is newer than this request.
+				$is_new_attempt = 'failed' === $previous_status && $last_created_at < $request_started;
+
+				if ( ! $is_new_attempt && $existing_tx_id && $last_created_at && ( time() - $last_created_at ) < $dedupe_window ) {
 					$status          = Gopay_Gateway_API::get_status( $order_id );
 					$reusable_states = array( 'CREATED', 'PAYMENT_METHOD_CHOSEN', 'AUTHORIZED' );
 
-					if ( 200 === $status->statusCode
+					if ( 200 === (int) $status->statusCode
 						&& in_array( $status->json['state'] ?? '', $reusable_states, true )
 						&& ! empty( $status->json['gw_url'] ) ) {
 
 						Gopay_Gateway_Log::insert_log( array(
 							'order_id'       => $order_id,
 							'transaction_id' => $existing_tx_id,
-							'message'        => 'Duplicate process_payment - reusing existing GoPay payment',
+							'message'        => 'Duplicate submit - reusing GoPay payment',
 							'log_level'      => 'INFO',
 							'log'            => $status,
 						) );
@@ -1170,13 +1219,32 @@ function init_gopay_gateway_gateway() {
 					);
 				}
 
-				$gopay_payment_method = filter_input( INPUT_POST, 'gopay_payment_method' );
-				$is_retry             = $this->payment_retry &&
-											is_page( wc_get_page_id( 'checkout' ) ) &&
-											! empty( get_query_var( 'order-pay' ) );
+				// On payment retry with a known original payment method, the payment
+				// method is taken from the order and the request is ignored,
+				// so the restriction cannot be bypassed.
+				$retry_instruments = $this->is_payment_retry() ?
+					Gopay_Gateway_API::get_retry_payment_instruments( $order ) : null;
 
-				$request_card_token = filter_input( INPUT_POST, 'request_card_token' ) ?? false;
-				$card_id = filter_input( INPUT_POST, 'saved_card' ) ?? '';
+				$gopay_payment_method = '';
+				$request_card_token   = false;
+				$card_id              = '';
+
+				if ( empty( $retry_instruments ) ) {
+					if ( isset( $_POST['gopay_payment_method'] ) ) {
+						$gopay_payment_method = sanitize_text_field( wp_unslash( $_POST['gopay_payment_method'] ) );
+					} elseif ( isset( $_REQUEST['payment_data']['gopay_payment_method'] ) ) {
+						$gopay_payment_method = sanitize_text_field( wp_unslash( $_REQUEST['payment_data']['gopay_payment_method'] ) );
+					}
+
+					if ( isset( $_POST['request_card_token'] ) ) {
+						$request_card_token = sanitize_text_field( wp_unslash( $_POST['request_card_token'] ) );
+					}
+
+					if ( isset( $_POST['saved_card'] ) ) {
+						$card_id = sanitize_text_field( wp_unslash( $_POST['saved_card'] ) );
+					}
+					// phpcs:enable WordPress.Security.NonceVerification
+				}
 
 				// Add GoPay payment method to order.
 				if ( $gopay_payment_method ) {
@@ -1192,26 +1260,11 @@ function init_gopay_gateway_gateway() {
 				// Rounding total to 2 decimals.
 				$order->set_total( wc_format_decimal( $order->get_total(), 2 ) );
 
-				// Try to get Payment method from $_POST or $_Request
-				if (isset($_POST['gopay_payment_method'])) {
-					$gopay_payment_method = sanitize_text_field($_POST['gopay_payment_method']);
-				} elseif (isset($_REQUEST['payment_data']) && isset($_REQUEST['payment_data']['gopay_payment_method'])) {
-					$gopay_payment_method = sanitize_text_field($_REQUEST['payment_data']['gopay_payment_method']);
-				}
-
-				if (isset($_POST['saved_card'])) {
-					$card_id = sanitize_text_field($_POST['saved_card']);
-				}
-
-				if (isset($_POST['request_card_token'])) {
-					$request_card_token = sanitize_text_field($_POST['request_card_token']);
-				}
-
 				$response = Gopay_Gateway_API::create_payment(
 					$gopay_payment_method,
 					$order,
 					! empty( $subscription ) ? ( $subscription->get_date( 'end' ) ?: gmdate( 'Y-m-d', strtotime( '+5 years' ) ) ) : '',
-					$is_retry,
+					$retry_instruments,
 					$request_card_token,
 					$card_id
 				);
